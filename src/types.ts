@@ -31,6 +31,11 @@ export interface StripUnusedConfig {
   srcInclude?: FilterPattern;
   srcExclude?: FilterPattern;
   whitelist?: string[];
+  /**
+   * Package names whose files under node_modules are scanned for icon references too (e.g. a
+   * source-only UI package that renders this app's icons). node_modules is otherwise skipped.
+   */
+  packagesInclude?: string[];
 }
 
 export interface PluginConfig {
@@ -40,4 +45,10 @@ export interface PluginConfig {
   typesFileName?: string;
   spriteFileName?: string;
   gitignore?: boolean;
+  /**
+   * Module id this sprite is imported from. Defaults to 'virtual:svg-sprite', which is typed via
+   * vite-plugin-svg-spritegen/client. Give additional sprites in the same app their own id; the
+   * generated types file then declares that module in full.
+   */
+  id?: string;
 }

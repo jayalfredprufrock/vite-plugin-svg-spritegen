@@ -26,13 +26,17 @@
         "default": "./dist/index.js",
         "types": "./dist/index.d.ts"
       }
+    },
+    "./client": {
+      "types": "./client.d.ts"
     }
   },
   "scripts": {
     "start": "npm run build:watch",
     "build": "vite build & tsc --emitDeclarationOnly --declaration",
     "build:watch": "vite build --watch & tsc --emitDeclarationOnly --declaration -w",
-    "lint": "eslint . --fix"
+    "lint": "eslint . --fix",
+    "test": "vitest run"
   },
   "author": "",
   "license": "ISC",
@@ -44,7 +48,8 @@
     "url": "https://github.com/jayalfredprufrock/vite-plugin-svg-spritegen/issues"
   },
   "files": [
-    "dist"
+    "dist",
+    "client.d.ts"
   ],
   "homepage": "https://github.com/jayalfredprufrock/vite-plugin-svg-spritegen#readme",
   "dependencies": {
@@ -67,6 +72,7 @@
     "eslint-plugin-prettier": "^5.1.3",
     "prettier": "^3.2.5",
     "typescript": "^5.4.5",
-    "vite": "^8.0.11"
+    "vite": "^8.0.11",
+    "vitest": "^4.1.12"
   }
 }

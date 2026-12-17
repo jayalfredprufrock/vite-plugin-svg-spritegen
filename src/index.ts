@@ -3,11 +3,10 @@ import path from 'node:path';
 import { FSWatcher, watch as watchDirs } from 'chokidar';
 import { normalizePath } from 'vite';
 import { buildSvgMap } from './build-svg-map';
-import { writeTypes } from './write-types';
+import { VIRTUAL_MODULE_ID, writeTypes } from './write-types';
 import { writeGitignore } from './write-gitignore';
 import { buildSpriteContent, writeSprite } from './write-sprite';
-import { writeIfChanged } from './write-if-changed';
-import type { FilterPattern, Plugin } from 'vite';
+import type { FilterPattern, Plugin, ViteDevServer } from 'vite';
 import type { InputConfigWithDefaults, PluginConfig, StripUnusedConfig, SvgMap } from './types';
 
 // Matches the contents of any single-quoted, double-quoted, or backtick string literal.
@@ -51,9 +50,9 @@ const stripUnusedDefaults = {
   ],
   srcExclude: [],
   whitelist: [],
+  packagesInclude: [],
 } satisfies Required<StripUnusedConfig>;
 
-const SPRITE_VIRTUAL_ID = '\0virtual:svg-spritegen-sprite';
 const SPRITE_URL_PLACEHOLDER = '__SVG_SPRITEGEN_SPRITE_URL_PLACEHOLDER__';
 
 const toFilterArray = (p: FilterPattern): (string | RegExp)[] =>
@@ -96,7 +95,27 @@ export function svgSpritegen(config: PluginConfig): Plugin {
   const matchPatternRe = new RegExp(stripUnusedResolved.matchPattern, 'g');
 
   const idIncludes = toFilterArray(stripUnusedResolved.srcInclude);
-  const idExcludes = ['**/node_modules/**', ...toFilterArray(stripUnusedResolved.srcExclude)];
+  // node_modules is skipped by the native filter (no JS call per dependency file) unless some
+  // packages opted in; then the check moves into the handler, which only lets those through.
+  const scanPackages = stripUnusedResolved.packagesInclude;
+  const idExcludes = [
+    ...(scanPackages.length ? [] : ['**/node_modules/**']),
+    ...toFilterArray(stripUnusedResolved.srcExclude),
+  ];
+  const isScannedId = (id: string) => {
+    const normalized = normalizePath(id);
+    const at = normalized.lastIndexOf('/node_modules/');
+    if (at === -1) return true;
+    // The part after the innermost node_modules is the package that owns the file; this also
+    // covers pnpm's .pnpm/<name>@<version>/node_modules/<name>/ layout, and excludes the
+    // listed package's own dependencies.
+    const rest = normalized.slice(at + '/node_modules/'.length);
+    return scanPackages.some(pkg => rest.startsWith(`${pkg}/`));
+  };
+
+  const moduleId = config.id ?? VIRTUAL_MODULE_ID;
+  const resolvedModuleId = `\0${moduleId}`;
+  const escapeRe = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   let watcher: FSWatcher | undefined;
   let allSvgs: SvgMap;
@@ -104,12 +123,43 @@ export function svgSpritegen(config: PluginConfig): Plugin {
   let isBuild = false;
   let viteBase = '/';
   let spriteRefId: string | undefined;
+  let server: ViteDevServer | undefined;
+
+  // After the icon set changes in dev, drop the cached virtual module in every environment so
+  // the next request re-runs `load` (new iconNames), and push an HMR update to the client.
+  const invalidateVirtualModule = () => {
+    if (!server) return;
+    for (const environment of Object.values(server.environments)) {
+      const mod = environment.moduleGraph.getModuleById(resolvedModuleId);
+      if (!mod) continue;
+      environment.moduleGraph.invalidateModule(mod);
+      void environment.reloadModule(mod);
+    }
+  };
+
+  const regenerate = async () => {
+    allSvgs = await buildSvgMap(inputConfigsResolved, spriteFilePath);
+    writeSprite(spriteFilePath, allSvgs);
+    await writeTypes(typesFilePath, allSvgs, moduleId);
+    invalidateVirtualModule();
+  };
 
   return {
     name: 'svg-spritegen',
+    api: { moduleId },
     enforce: 'pre',
 
     configResolved(viteConfig) {
+      const sameId = viteConfig.plugins.filter(
+        p => p.name === 'svg-spritegen' && (p.api as { moduleId?: string })?.moduleId === moduleId,
+      );
+      if (sameId.length > 1) {
+        throw new Error(
+          `[svg-spritegen] ${sameId.length} plugin instances use the module id "${moduleId}". ` +
+            'Give each sprite its own `id` option.',
+        );
+      }
+
       isBuild = viteConfig.command === 'build';
       viteBase = viteConfig.base ?? '/';
       inputConfigsResolved = resolveInputs(viteConfig.root);
@@ -118,34 +168,34 @@ export function svgSpritegen(config: PluginConfig): Plugin {
       ));
     },
 
+    configureServer(devServer) {
+      server = devServer;
+      devServer.httpServer?.once('close', () => void watcher?.close());
+    },
+
     async buildStart() {
       // Everything below writes into outputDir, which may not exist yet (e.g. all icons come
       // from node_modules, so the project has no icon folder of its own).
       mkdirSync(outputPath, { recursive: true });
       allSvgs = await buildSvgMap(inputConfigsResolved, spriteFilePath);
-      await writeTypes(typesFilePath, allSvgs);
+      await writeTypes(typesFilePath, allSvgs, moduleId);
 
       if (config.gitignore !== false) {
         await writeGitignore(gitignoreFilePath, spriteNameResolved);
       }
 
-      if (isBuild) {
-        // Ensure the sprite file exists so the user's import can be resolved on a fresh build.
-        // The content is irrelevant — we redirect the import to a virtual id and emit the
-        // real sprite as a build asset in buildEnd.
-        writeIfChanged(spriteFilePath);
-        return;
-      }
+      // In build the sprite is emitted as an asset in buildEnd; nothing on disk is needed.
+      if (isBuild) return;
 
       writeSprite(spriteFilePath, allSvgs);
 
       const onWatch = (changedPath: string) => {
-        if (changedPath === spriteFilePath) return;
-        buildSvgMap(inputConfigsResolved, spriteFilePath).then(newAllSvgFiles => {
-          writeSprite(spriteFilePath, newAllSvgFiles);
-        });
+        if (normalizePath(changedPath) === spriteFilePath) return;
+        if (!changedPath.endsWith('.svg')) return;
+        regenerate().catch(e => console.error('[svg-spritegen] failed to regenerate sprite', e));
       };
 
+      if (watcher) return; // buildStart can run more than once (e.g. dev server restarts)
       const inputPaths = inputConfigsResolved.map(c => c.baseDir);
       watcher = watchDirs(inputPaths, { ignoreInitial: true })
         .on('add', onWatch)
@@ -154,24 +204,34 @@ export function svgSpritegen(config: PluginConfig): Plugin {
     },
 
     resolveId: {
-      filter: { id: new RegExp(`${spriteNameResolved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) },
-      async handler(source, importer) {
-        if (!isBuild) return null;
-        if (source === SPRITE_VIRTUAL_ID) return null;
-
-        const resolved = await this.resolve(source, importer, { skipSelf: true });
-        if (resolved && normalizePath(resolved.id) === spriteFilePath) {
-          return SPRITE_VIRTUAL_ID;
-        }
-        return null;
+      filter: { id: new RegExp(`^${escapeRe(moduleId)}$`) },
+      handler() {
+        return resolvedModuleId;
       },
     },
 
-    load(id) {
-      if (id === SPRITE_VIRTUAL_ID) {
-        return `export default ${JSON.stringify(SPRITE_URL_PLACEHOLDER)};`;
-      }
-      return null;
+    load: {
+      filter: { id: new RegExp(`^\\0${escapeRe(moduleId)}$`) },
+      handler() {
+        const iconNames = `export const iconNames = Object.freeze(${JSON.stringify(
+          [...(allSvgs?.keys() ?? [])].sort(),
+        )});`;
+
+        // Build: a placeholder swapped for the emitted asset's hashed URL in renderChunk. The
+        // sprite is always emitted as a separate file, regardless of assetsInlineLimit.
+        if (isBuild) {
+          return `export const href = ${JSON.stringify(SPRITE_URL_PLACEHOLDER)};\n${iconNames}\n`;
+        }
+
+        // Dev (and Vitest): let Vite serve the sprite on disk as a URL asset, so it gets the
+        // usual dev URL and file-change handling.
+        return [
+          `import href from ${JSON.stringify(`${spriteFilePath}?no-inline`)};`,
+          'export { href };',
+          iconNames,
+          '',
+        ].join('\n');
+      },
     },
 
     transform: {
@@ -179,8 +239,9 @@ export function svgSpritegen(config: PluginConfig): Plugin {
         id: { include: idIncludes, exclude: idExcludes },
         code: matchPatternRe,
       },
-      handler(code) {
+      handler(code, id) {
         if (!isBuild || !stripUnusedResolved.enabled) return null;
+        if (!isScannedId(id)) return null;
 
         const matches = [...code.matchAll(matchPatternRe)].flatMap(
           ({ groups }) => groups?.icon ?? [],
