@@ -104,6 +104,48 @@ describe('virtual:svg-sprite in dev', () => {
     expect(readFileSync(path.join(root, 'src/icons/types.ts'), 'utf8')).toContain('"heart"');
   });
 
+  describe('before the server listens (buildStart has not run)', () => {
+    const startUnlistened = async (root: string) => {
+      const server = await createServer({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        server: { port: 0, host: '127.0.0.1' },
+        plugins: [plugin()],
+      });
+      servers.push(server);
+      return server;
+    };
+
+    it.each([
+      ['no sprite on disk', false],
+      ['a sprite from an earlier run', true],
+    ])('loads every icon with %s', async (_, hasSprite) => {
+      const root = makeApp(['star', 'plus']);
+      const spritePath = path.join(root, 'src/icons/sprite.svg');
+      if (hasSprite) writeFileSync(spritePath, '<svg></svg>');
+      const server = await startUnlistened(root);
+
+      const mod = await server.ssrLoadModule('virtual:svg-sprite');
+      expect(mod.iconNames).toEqual(['plus', 'star']);
+      expect(mod.href).toMatch(/^\/src\/icons\/sprite\.svg(\?|$)/);
+      expect(readFileSync(spritePath, 'utf8')).toContain('id="star"');
+    });
+
+    it('picks up icons added between the early load and buildStart', async () => {
+      const root = makeApp(['star']);
+      const server = await startUnlistened(root);
+      expect((await server.ssrLoadModule('virtual:svg-sprite')).iconNames).toEqual(['star']);
+
+      writeFileSync(path.join(root, 'src/icons/heart.svg'), svg('M1 1h2v2H1z'));
+      await server.listen();
+      expect((await server.ssrLoadModule('virtual:svg-sprite')).iconNames).toEqual([
+        'heart',
+        'star',
+      ]);
+    });
+  });
+
   it('keeps two apps with different icon sets separate', async () => {
     const [a, b] = await Promise.all([startDev(makeApp(['alpha'])), startDev(makeApp(['beta']))]);
     expect((await a.ssrLoadModule('virtual:svg-sprite')).iconNames).toEqual(['alpha']);

@@ -119,6 +119,8 @@ export function svgSpritegen(config: PluginConfig): Plugin {
 
   let watcher: FSWatcher | undefined;
   let allSvgs: SvgMap;
+  let svgsReady: Promise<SvgMap> | undefined;
+  let servedIconNames: string | undefined;
   const referencedSvgs: SvgMap = new Map();
   let isBuild = false;
   let viteBase = '/';
@@ -137,9 +139,31 @@ export function svgSpritegen(config: PluginConfig): Plugin {
     }
   };
 
-  const regenerate = async () => {
+  const scanSvgs = async () => {
+    // outputDir may not exist yet (e.g. all icons come from node_modules, so the project has no
+    // icon folder of its own).
+    mkdirSync(outputPath, { recursive: true });
     allSvgs = await buildSvgMap(inputConfigsResolved, spriteFilePath);
-    writeSprite(spriteFilePath, allSvgs);
+    // In build the sprite is emitted as an asset in buildEnd; nothing on disk is needed.
+    if (!isBuild) writeSprite(spriteFilePath, allSvgs);
+    return allSvgs;
+  };
+
+  // Rescans the icons. The promise is kept so `load` can wait for a scan that is already running.
+  const refreshSvgs = () => {
+    const scan = scanSvgs();
+    svgsReady = scan;
+    scan.catch(() => {
+      // Let the next load retry rather than replaying the failure.
+      if (svgsReady === scan) svgsReady = undefined;
+    });
+    return scan;
+  };
+
+  const serializeIconNames = (svgMap: SvgMap) => JSON.stringify([...svgMap.keys()].sort());
+
+  const regenerate = async () => {
+    await refreshSvgs();
     await writeTypes(typesFilePath, allSvgs, moduleId);
     invalidateVirtualModule();
   };
@@ -174,20 +198,20 @@ export function svgSpritegen(config: PluginConfig): Plugin {
     },
 
     async buildStart() {
-      // Everything below writes into outputDir, which may not exist yet (e.g. all icons come
-      // from node_modules, so the project has no icon folder of its own).
-      mkdirSync(outputPath, { recursive: true });
-      allSvgs = await buildSvgMap(inputConfigsResolved, spriteFilePath);
+      await refreshSvgs();
       await writeTypes(typesFilePath, allSvgs, moduleId);
 
       if (config.gitignore !== false) {
         await writeGitignore(gitignoreFilePath, spriteNameResolved);
       }
 
-      // In build the sprite is emitted as an asset in buildEnd; nothing on disk is needed.
       if (isBuild) return;
 
-      writeSprite(spriteFilePath, allSvgs);
+      // The module may have been loaded before buildStart (see `load`), with icons that have
+      // since changed.
+      if (servedIconNames !== undefined && servedIconNames !== serializeIconNames(allSvgs)) {
+        invalidateVirtualModule();
+      }
 
       const onWatch = (changedPath: string) => {
         if (normalizePath(changedPath) === spriteFilePath) return;
@@ -212,10 +236,11 @@ export function svgSpritegen(config: PluginConfig): Plugin {
 
     load: {
       filter: { id: new RegExp(`^\\0${escapeRe(moduleId)}$`) },
-      handler() {
-        const iconNames = `export const iconNames = Object.freeze(${JSON.stringify(
-          [...(allSvgs?.keys() ?? [])].sort(),
-        )});`;
+      async handler() {
+        // Vite's dev server only runs buildStart once it listens, but the module can be loaded
+        // before that (e.g. by Astro's content.config.ts), so scan here if nothing has yet.
+        servedIconNames = serializeIconNames(await (svgsReady ?? refreshSvgs()));
+        const iconNames = `export const iconNames = Object.freeze(${servedIconNames});`;
 
         // Build: a placeholder swapped for the emitted asset's hashed URL in renderChunk. The
         // sprite is always emitted as a separate file, regardless of assetsInlineLimit.
